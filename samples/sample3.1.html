@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Air Quality Details</title>
+    <style>
+        /* Shared Styling */
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #121212;
+            color: #E0E0E0;
+            margin: 0;
+            padding: 20px;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        h1 {
+            color: #bb86fc;
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        .back-link {
+            display: inline-block;
+            margin-bottom: 20px;
+            color: #bb86fc;
+            text-decoration: none;
+            border: 1px solid #bb86fc;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        .back-link:hover {
+            background-color: #333;
+        }
+        /* Detail Cards for Current Values */
+        .detail-cards {
+            display: flex;
+            justify-content: space-around;
+            gap: 20px;
+            margin-bottom: 40px;
+        }
+        .detail-card {
+            background-color: #1e1e1e;
+            border-radius: 12px;
+            padding: 20px;
+            text-align: center;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.4);
+            flex: 1;
+            border: 1px solid #333;
+        }
+        /* Icon Styling */
+        .card-icon svg {
+            width: 40px;
+            height: 40px;
+            fill: #bb86fc;
+            margin-bottom: 10px;
+        }
+
+        .card-title {
+            display: block;
+            font-size: 1.1em;
+            color: #AAAAAA;
+            margin-bottom: 10px;
+        }
+        .card-value {
+            display: block;
+            font-size: 2.5em;
+            font-weight: bold;
+            color: #FFFFFF;
+        }
+        .card-unit {
+            font-size: 1.2em;
+            color: #999999;
+            display: block;
+        }
+
+        /* Chart Styling */
+        .chart-section {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+        .chart-box {
+            background-color: #1e1e1e;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.4);
+            height: 400px;
+        }
+        .chart-box h2 {
+            font-size: 1.2em;
+            color: #BBBBBB;
+            margin-bottom: 15px;
+        }
+        
+        @media (max-width: 900px) {
+            .chart-section {
+                grid-template-columns: 1fr;
+            }
+            .detail-cards {
+                flex-direction: column;
+            }
+        }
+
+    </style>
+    
+    <!-- CRITICAL: Script Loading Order -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/moment@2.30.1/moment.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-moment@1.0.1/dist/chartjs-adapter-moment.min.js"></script>
+
+</head>
+<body>
+    <div class="container">
+        <h1>Air Quality Analysis</h1>
+        <a href="/" class="back-link">← Back to Main Dashboard</a>
+        
+        <div class="detail-cards">
+            <!-- Current MQ7 Value (CO / LPG) -->
+            <div class="detail-card">
+                <div class="card-icon">
+                    <!-- Gas Tank/Cylinder Icon -->
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v7a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4zm0 20v-5m-4-1h8M16 12h-8"/></svg>
+                </div>
+                <span class="card-title">MQ7 (CO/LPG)</span>
+                <span class="card-value">{{ current_data.MQ7 }}</span>
+                <span class="card-unit">PPM</span>
+            </div>
+            
+            <!-- Current MQ2 Value (Smoke / LPG) -->
+            <div class="detail-card">
+                <div class="card-icon">
+                    <!-- Smoke/Flame Icon -->
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 20c0-1.7 1.3-3 3-3 1.7 0 3 1.3 3 3s-1.3 3-3 3c-1.7 0-3-1.3-3-3zM15 15h2a3 3 0 0 0 3-3V4H4v8a3 3 0 0 0 3 3h2M7 17a3 3 0 0 1-3-3V8m16 8a3 3 0 0 0 3-3V8"/></svg>
+                </div>
+                <span class="card-title">MQ2 (Smoke/LPG)</span>
+                <span class="card-value">{{ current_data.MQ2 }}</span>
+                <span class="card-unit">ADC Value</span>
+            </div>
+            
+        </div>
+        
+        <div class="chart-section">
+            <div class="chart-box">
+                <h2>24h History: MQ7 (CO/LPG)</h2>
+                <canvas id="mq7Chart"></canvas>
+            </div>
+            <div class="chart-box">
+                <h2>24h History: MQ2 (Smoke/LPG)</h2>
+                <canvas id="mq2Chart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const mqChartData = {{ mq_chart_data | safe }};
+        let mq7Chart, mq2Chart;
+
+        function createChart(chartId, label, data, color, unit) {
+            const ctx = document.getElementById(chartId).getContext('2d');
+            
+            const chartData = data.times.map((t, i) => ({
+                x: t,
+                y: data.values[i]
+            }));
+
+            return new Chart(ctx, {
+                type: 'line',
+                data: {
+                    datasets: [
+                        {
+                            label: label,
+                            data: chartData,
+                            borderColor: color,
+                            backgroundColor: color.replace('1)', '0.3)'),
+                            borderWidth: 2,
+                            pointRadius: 3,
+                            tension: 0.4,
+                            fill: true,
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        x: {
+                            type: 'time',
+                            time: {
+                                unit: 'hour',
+                                displayFormats: {
+                                    hour: 'hA'
+                                }
+                            },
+                            title: {
+                                display: true,
+                                text: 'Time (UTC)'
+                            },
+                            grid: { color: '#333333' }
+                        },
+                        y: {
+                            title: {
+                                display: true,
+                                text: unit
+                            },
+                            grid: { color: '#333333' }
+                        }
+                    },
+                    plugins: {
+                        legend: { labels: { color: '#E0E0E0' } }
+                    }
+                }
+            });
+        }
+
+        // Initialize charts on page load
+        document.addEventListener('DOMContentLoaded', () => {
+            if (mqChartData.MQ7.times.length > 0) {
+                mq7Chart = createChart('mq7Chart', 'MQ7 (CO/LPG)', mqChartData.MQ7, 'rgba(255, 165, 0, 1)', 'PPM');
+            } else {
+                 document.getElementById('mq7Chart').parentElement.innerHTML = '<h2>24h History: MQ7 (CO/LPG)</h2><p style="text-align:center; color:#777;">No historical data available yet.</p>';
+            }
+            
+            if (mqChartData.MQ2.times.length > 0) {
+                mq2Chart = createChart('mq2Chart', 'MQ2 (Smoke/LPG)', mqChartData.MQ2, 'rgba(100, 100, 100, 1)', 'ADC Value');
+            } else {
+                 document.getElementById('mq2Chart').parentElement.innerHTML = '<h2>24h History: MQ2 (Smoke/LPG)</h2><p style="text-align:center; color:#777;">No historical data available yet.</p>';
+            }
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Weather & Air Quality Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, collection, query, limit, orderBy } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- GLOBAL VARIABLES ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-weather-app';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db = null;
+        let auth = null;
+        let userId = null;
+        let isAuthReady = false;
+        
+        // Expose to global scope for use in non-module scripts
+        window.currentData = {};
+
+        // Utility function to convert base64 to ArrayBuffer for audio
+        function base64ToArrayBuffer(base64) {
+            const binaryString = window.atob(base64);
+            const len = binaryString.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return bytes.buffer;
+        }
+
+        // Utility function to convert PCM audio to WAV format Blob
+        function pcmToWav(pcm16, sampleRate = 16000) {
+            const numChannels = 1;
+            const bytesPerSample = 2; // 16-bit PCM
+            const buffer = new ArrayBuffer(44 + pcm16.length * bytesPerSample);
+            const view = new DataView(buffer);
+            let offset = 0;
+
+            function writeString(s) {
+                for (let i = 0; i < s.length; i++) {
+                    view.setUint8(offset + i, s.charCodeAt(i));
+                }
+                offset += s.length;
+            }
+
+            function writeUint32(i) {
+                view.setUint32(offset, i, true);
+                offset += 4;
+            }
+
+            function writeUint16(i) {
+                view.setUint16(offset, i, true);
+                offset += 2;
+            }
+
+            // RIFF header
+            writeString('RIFF');
+            writeUint32(36 + pcm16.length * bytesPerSample);
+            writeString('WAVE');
+
+            // FMT sub-chunk
+            writeString('fmt ');
+            writeUint32(16); // Sub-chunk size (16 for PCM)
+            writeUint16(1); // Audio format (1 for PCM)
+            writeUint16(numChannels);
+            writeUint32(sampleRate);
+            writeUint32(sampleRate * numChannels * bytesPerSample); // Byte rate
+            writeUint16(numChannels * bytesPerSample); // Block align
+            writeUint16(bytesPerSample * 8); // Bits per sample
+
+            // DATA sub-chunk
+            writeString('data');
+            writeUint32(pcm16.length * bytesPerSample);
+
+            // Write PCM data
+            for (let i = 0; i < pcm16.length; i++) {
+                view.setInt16(offset, pcm16[i], true);
+                offset += bytesPerSample;
+            }
+
+            return new Blob([buffer], { type: 'audio/wav' });
+        }
+
+
+        // --- FIREBASE INITIALIZATION AND AUTHENTICATION ---
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase config is missing.");
+                return;
+            }
+
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                console.log("Firebase initialized.");
+
+                // Sign in using custom token or anonymously
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Listen for Auth State Changes
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        console.log("User authenticated. UID:", userId);
+                    } else {
+                        // Fallback user ID if sign-in fails
+                        userId = crypto.randomUUID();
+                        console.warn("Signed out/Anonymous. Using generated UID:", userId);
+                    }
+                    isAuthReady = true;
+                    startDataListener(); // Start listening for data only after auth is ready
+                    document.getElementById('user-id-display').textContent = userId;
+                });
+                
+            } catch (error) {
+                console.error("Firebase initialization or authentication failed:", error);
+            }
+        }
+
+        // --- FIRESTORE DATA LISTENER ---
+        function startDataListener() {
+            if (!isAuthReady || !db) return;
+
+            // Path for public artifacts
+            const path = `artifacts/${appId}/public/data/weather_readings`;
+            const readingsCol = collection(db, path);
+
+            // Query to get the latest reading (assuming a timestamp field like 'timestamp')
+            const q = query(readingsCol, orderBy("timestamp", "desc"), limit(1));
+
+            onSnapshot(q, (snapshot) => {
+                if (!snapshot.empty) {
+                    const latestDoc = snapshot.docs[0];
+                    const data = latestDoc.data();
+                    
+                    // The data structure based on the Arduino output (e.g., T, H, P, A, UVI, Rain, MQ7, MQ2)
+                    window.currentData = {
+                        T: data.T ? parseFloat(data.T) : 0,
+                        H: data.H ? parseFloat(data.H) : 0,
+                        P: data.P ? parseFloat(data.P) : 0,
+                        A: data.A ? parseFloat(data.A) : 0,
+                        UVI: data.UVI ? parseInt(data.UVI) : 0,
+                        Rain: data.Rain || 'No Data',
+                        MQ7: data.MQ7 ? parseFloat(data.MQ7) : 0,
+                        MQ2: data.MQ2 ? parseInt(data.MQ2) : 0,
+                        timestamp: data.timestamp ? new Date(data.timestamp.toDate()).toLocaleTimeString() : 'N/A'
+                    };
+
+                    updateDashboard(window.currentData);
+                } else {
+                    console.log("No weather data found in Firestore.");
+                    // Set default mock data if none exists
+                    updateDashboard({
+                        T: 25.0, H: 60.0, P: 1012.0, A: 50.0, UVI: 5, 
+                        Rain: 'No Rain.', MQ7: 2.0, MQ2: 150, timestamp: 'Mock Data'
+                    });
+                }
+            }, (error) => {
+                console.error("Firestore snapshot error:", error);
+                document.getElementById('realtime-status').textContent = "Connection Error";
+                document.getElementById('realtime-status').classList.replace('bg-green-500', 'bg-red-500');
+            });
+        }
+
+        // --- DASHBOARD UPDATE LOGIC ---
+
+        function updateDashboard(data) {
+            document.getElementById('temp-value').textContent = data.T.toFixed(1) + '°C';
+            document.getElementById('humid-value').textContent = data.H.toFixed(1) + '%';
+            document.getElementById('pressure-value').textContent = data.P.toFixed(1) + 'hPa';
+            document.getElementById('uv-value').textContent = data.UVI;
+            document.getElementById('rain-value').textContent = data.Rain;
+            document.getElementById('mq2-value').textContent = data.MQ2;
+            document.getElementById('mq7-value').textContent = data.MQ7.toFixed(2) + 'ppm';
+            document.getElementById('alt-value').textContent = data.A.toFixed(0) + 'm';
+            
+            document.getElementById('last-updated').textContent = `Last Updated: ${data.timestamp}`;
+            document.getElementById('realtime-status').textContent = "Realtime Data";
+            document.getElementById('realtime-status').classList.replace('bg-red-500', 'bg-green-500');
+            
+            // Update rain icon based on status
+            const rainIcon = document.getElementById('rain-icon');
+            if (data.Rain.includes('Rain Detected')) {
+                rainIcon.innerHTML = `<svg class="w-8 h-8 text-blue-400" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 21a9 9 0 01-9-9c0-1.85.45-3.6.45-3.6s-1.8-1.5-.6-4.5c.35-1.5.3-2.1.25-2.4a.5.5 0 01.8-.45C4.7 2.65 6.65 3 9 3c3.55 0 6.6 1.45 8.7 3.6 2.15 2.2 3.3 5.1 3.3 8.4 0 4.97-4.03 9-9 9zM12 4a8 8 0 00-6.15 3.12 1 1 0 00-.06 1.34L7 9.5a1 1 0 001.4-.04 6 6 0 0110.16 7.6l.08.1C18.6 14.86 15.55 13 12 13c-2.48 0-4.66.75-6.3 2.06L4.7 16a.5.5 0 00-.1.7c.3.5.7.8 1.1 1.04C6.8 19 9.3 20 12 20c4.4 0 8-3.6 8-8s-3.6-8-8-8z"/></svg>`;
+            } else {
+                rainIcon.innerHTML = `<svg class="w-8 h-8 text-green-400" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M11 20.938A9.011 9.011 0 013 12C3 6.477 7.477 2 13 2c3.52 0 6.613 1.83 8.353 4.544a.5.5 0 01-.84.538C19.7 5.757 16.5 4 13 4c-4.418 0-8 3.582-8 8s3.582 8 8 8c1.373 0 2.682-.35 3.84-.993l.365.633a.5.5 0 01-.177.67A9.006 9.006 0 0111 20.938zM17 12a5 5 0 100 10 5 5 0 000-10z"/></svg>`;
+            }
+        }
+
+        // --- TEXT TO SPEECH (TTS) FUNCTION ---
+        window.synthesizeSpeech = async (text, speaker, targetElementId) => {
+            const outputElement = document.getElementById(targetElementId);
+            outputElement.innerHTML = `<span class="text-sm text-yellow-600">Generating audio...</span>`;
+
+            // Define the voices available
+            const voiceMap = {
+                'cheer': 'Zephyr',
+                'firm': 'Kore'
+            };
+
+            const voiceName = voiceMap[speaker] || 'Zephyr'; // Default to Zephyr
+
+            const payload = {
+                contents: [{
+                    parts: [{ text: text }]
+                }],
+                generationConfig: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: voiceName }
+                        }
+                    }
+                },
+                model: "gemini-2.5-flash-preview-tts"
+            };
+
+            const apiKey = ""; // Leave as-is, canvas handles this
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+
+            // Exponential backoff retry logic
+            const maxRetries = 3;
+            for (let attempt = 0; attempt < maxRetries; attempt++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) {
+                        throw new Error(`API returned status ${response.status}`);
+                    }
+
+                    const result = await response.json();
+                    const part = result?.candidates?.[0]?.content?.parts?.[0];
+                    const audioData = part?.inlineData?.data;
+                    const mimeType = part?.inlineData?.mimeType;
+
+                    if (audioData && mimeType && mimeType.startsWith("audio/")) {
+                        const match = mimeType.match(/rate=(\d+)/);
+                        const sampleRate = match ? parseInt(match[1], 10) : 16000;
+                        const pcmData = base64ToArrayBuffer(audioData);
+                        
+                        // API returns signed PCM16 audio data.
+                        const pcm16 = new Int16Array(pcmData);
+                        const wavBlob = pcmToWav(pcm16, sampleRate);
+                        const audioUrl = URL.createObjectURL(wavBlob);
+
+                        outputElement.innerHTML = `
+                            <audio controls class="w-full">
+                                <source src="${audioUrl}" type="audio/wav">
+                                Your browser does not support the audio element.
+                            </audio>
+                        `;
+                        return; // Success, exit loop
+                    } else {
+                        throw new Error("Invalid audio response structure or missing data.");
+                    }
+                } catch (error) {
+                    console.error(`TTS API call attempt ${attempt + 1} failed:`, error);
+                    if (attempt < maxRetries - 1) {
+                        const delay = Math.pow(2, attempt) * 1000;
+                        console.log(`Retrying in ${delay / 1000}s...`);
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                    } else {
+                        outputElement.innerHTML = `<span class="text-sm text-red-600">Failed to generate audio after ${maxRetries} attempts.</span>`;
+                    }
+                }
+            }
+        };
+
+
+        window.addEventListener('load', initializeFirebase);
+    </script>
+
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f4f7f9;
+        }
+        .card {
+            background-color: white;
+            border-radius: 12px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            transition: transform 0.3s ease;
+        }
+        .card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 10px rgba(0, 0, 0, 0.15);
+        }
+        .gradient-bg {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+
+    <!-- Header and User Info -->
+    <header class="mb-8">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center">
+            <h1 class="text-4xl font-bold text-gray-800 mb-2 md:mb-0">Smart Weather & Air Dashboard</h1>
+            <div class="text-right">
+                <span id="realtime-status" class="px-3 py-1 text-xs font-semibold rounded-full text-white bg-green-500">Connecting...</span>
+                <p id="last-updated" class="text-sm text-gray-500 mt-1">Last Updated: N/A</p>
+            </div>
+        </div>
+        <div class="mt-2 text-sm text-gray-600">
+            User ID: <span id="user-id-display" class="font-mono text-xs bg-gray-200 px-2 py-1 rounded">Loading...</span>
+        </div>
+    </header>
+
+    <!-- Main Grid for Sensor Data -->
+    <main class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+        
+        <!-- Temperature Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Temperature</p>
+                <p id="temp-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+        </div>
+
+        <!-- Humidity Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Humidity</p>
+                <p id="humid-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.75 17L9 20l-1 1h8l-1-1-1.375-3.5M10 16h4M3 12h2M21 12h-2M5.625 10.25a7.5 7.5 0 1112.75 0l-5 5.25a.75.75 0 01-1.25 0l-5-5.25z"></path></svg>
+        </div>
+        
+        <!-- Pressure Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Pressure</p>
+                <p id="pressure-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5a2 2 0 012-2h14a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2V5zM3 12v6a2 2 0 002 2h14a2 2 0 002-2v-6M12 21v-8"></path></svg>
+        </div>
+
+        <!-- Altitude Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Altitude</p>
+                <p id="alt-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16m-7 6h7"></path></svg>
+        </div>
+
+        <!-- UV Index Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">UV Index</p>
+                <p id="uv-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-yellow-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+        </div>
+
+        <!-- Rain Status Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Rain Status</p>
+                <p id="rain-value" class="text-xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <div id="rain-icon">
+                <!-- Icon updated dynamically -->
+            </div>
+        </div>
+        
+        <!-- MQ7 CO Card -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Carbon Monoxide (MQ7)</p>
+                <p id="mq7-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-orange-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.5 10.5V6.75a4.5 4.5 0 119 0v3.75M3.5 18H5m14 0h1.5M4 21h16m-4-6h-4M7.5 18.75h9m1.5 0h-12"></path></svg>
+        </div>
+
+        <!-- MQ2 Flammable Gas Card (Raw) -->
+        <div class="card p-6 flex items-center justify-between">
+            <div>
+                <p class="text-sm font-medium text-gray-500">Flammable Gas (MQ2)</p>
+                <p id="mq2-value" class="text-3xl font-extrabold text-gray-900">N/A</p>
+            </div>
+            <svg class="w-10 h-10 text-yellow-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>
+        </div>
+
+    </main>
+
+    <!-- Prediction and TTS Section -->
+    <section class="mt-8 bg-white p-6 md:p-8 card">
+        <h2 class="text-2xl font-bold text-gray-800 mb-4">Weather Prediction & Text-to-Speech</h2>
+        
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+            
+            <!-- Prediction Dropdown -->
+            <div class="md:col-span-1">
+                <label for="predictionType" class="block text-sm font-medium text-gray-700 mb-1">Select Prediction</label>
+                <select id="predictionType" class="w-full border-gray-300 rounded-lg shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2.5">
+                    <option value="tomorrow_weather">Tomorrow's Weather (Max Temp & Rain)</option>
+                    <option value="air_quality">Tomorrow's Air Quality (MQ7/MQ2)</option>
+                    <option value="uv_index">Tomorrow's UV Index</option>
+                </select>
+            </div>
+
+            <!-- TTS Speaker Dropdown -->
+            <div class="md:col-span-1">
+                <label for="ttsSpeaker" class="block text-sm font-medium text-gray-700 mb-1">Select Voice Tone</label>
+                <select id="ttsSpeaker" class="w-full border-gray-300 rounded-lg shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2.5">
+                    <option value="firm">Firm (Kore)</option>
+                    <option value="cheer">Cheerful (Zephyr)</option>
+                </select>
+            </div>
+            
+            <!-- Action Button -->
+            <div class="md:col-span-1">
+                <button onclick="handlePredictionAndTTS()" class="w-full gradient-bg text-white font-semibold py-2.5 px-4 rounded-lg shadow-md hover:shadow-lg transition duration-150">
+                    Get Prediction & Speak
+                </button>
+            </div>
+        </div>
+
+        <!-- Prediction Output -->
+        <div id="predictionOutput" class="mt-6 p-4 border border-gray-200 rounded-lg bg-gray-50 min-h-[100px] flex items-center justify-center text-gray-500">
+            Select a prediction type and click the button above.
+        </div>
+
+        <!-- TTS Output -->
+        <div id="ttsOutput" class="mt-4 p-2">
+            <!-- Audio controls will be placed here -->
+        </div>
+
+    </section>
+
+    <script>
+        // Data simulation and processing logic (exposed to global scope via module script)
+        // window.currentData is available here
+
+        // Simple predictive function based on the current live data (SIMULATED)
+        function predictTomorrowWeather(currentT, currentRainStatus) {
+            // Predict Max Temperature (T)
+            // Tends to hover around current temp, with a slight random variation
+            const maxTemp = currentT + (Math.random() * 5) - 1.5; // T +/- (up to 3.5C)
+
+            // Predict Rain Status
+            // If it's currently raining, 70% chance of rain tomorrow. If not, 30% chance.
+            let rainStatus;
+            if (currentRainStatus.includes('Rain Detected')) {
+                rainStatus = Math.random() < 0.7 ? "Rain Detected!" : "No Rain Expected.";
+            } else {
+                rainStatus = Math.random() < 0.3 ? "Light Rain Expected." : "No Rain Expected.";
+            }
+
+            return { maxTemp, rainStatus };
+        }
+        
+        function predictAirQuality(currentMQ7, currentMQ2) {
+            // Simulate minor fluctuation for air quality
+            const futureMQ7 = currentMQ7 * (1 + (Math.random() * 0.1 - 0.05));
+            const futureMQ2 = currentMQ2 * (1 + (Math.random() * 0.1 - 0.05));
+
+            let status = '';
+            if (futureMQ7 > 5.0 || futureMQ2 > 300) {
+                 status = 'Poor Air Quality. Potential risk of high CO/flammable gas.';
+            } else if (futureMQ7 > 3.0 || futureMQ2 > 200) {
+                 status = 'Moderate Air Quality. Ventilation recommended.';
+            } else {
+                 status = 'Good Air Quality.';
+            }
+
+            return { mq7: futureMQ7, mq2: futureMQ2, status: status };
+        }
+
+        function predictUVIndex(currentUVI) {
+            // Predict UV Index (tends to be similar to current, +/- 1 or 2)
+            let futureUVI = currentUVI + Math.round(Math.random() * 4) - 2;
+            futureUVI = Math.max(0, futureUVI); // UV cannot be negative
+
+            let status = '';
+            if (futureUVI >= 8) {
+                status = 'Very High - Sun protection is essential.';
+            } else if (futureUVI >= 6) {
+                status = 'High - Seek shade during midday.';
+            } else if (futureUVI >= 3) {
+                status = 'Moderate - Protection recommended.';
+            } else {
+                status = 'Low - Minimal protection needed.';
+            }
+            return { uvi: futureUVI, status: status };
+        }
+
+        // --- MAIN PREDICTION HANDLER ---
+        async function handlePredictionAndTTS() {
+            const predictionType = document.getElementById('predictionType').value;
+            const speaker = document.getElementById('ttsSpeaker').value;
+            const outputDiv = document.getElementById('predictionOutput');
+            const ttsDivId = 'ttsOutput';
+            
+            // Clear previous outputs
+            outputDiv.innerHTML = `<div class="flex items-center text-indigo-500 font-semibold"><svg class="animate-spin -ml-1 mr-3 h-5 w-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> Generating prediction...</div>`;
+            document.getElementById(ttsDivId).innerHTML = '';
+
+            // Ensure current data is available
+            const data = window.currentData;
+            if (!data || !data.T) {
+                outputDiv.innerHTML = `<span class="text-red-500">Error: Live sensor data is not available yet.</span>`;
+                return;
+            }
+
+            let predictionText = '';
+            let ttsPrompt = '';
+            
+            switch (predictionType) {
+                case 'tomorrow_weather':
+                    const weather = predictTomorrowWeather(data.T, data.Rain);
+                    
+                    predictionText = `
+                        <h3 class="text-2xl font-bold text-gray-800 mb-4">Tomorrow's Weather Outlook</h3>
+                        <div class="space-y-4">
+                            <!-- Max Temp -->
+                            <div class="p-3 border rounded-lg bg-indigo-50">
+                                <p class="text-base font-semibold text-gray-700 mb-1">Maximum Temperature:</p>
+                                <div class="flex items-center text-3xl font-bold text-indigo-600">
+                                    <svg class="w-6 h-6 mr-2 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+                                    <span>${weather.maxTemp.toFixed(1)}°C</span>
+                                </div>
+                            </div>
+
+                            <!-- Rain Status -->
+                            <div class="p-3 border rounded-lg ${weather.rainStatus.includes('No Rain') ? 'bg-green-50' : 'bg-blue-50'}">
+                                <p class="text-base font-semibold text-gray-700 mb-1">Rain Status:</p>
+                                <div class="flex items-center text-3xl font-bold ${weather.rainStatus.includes('No Rain') ? 'text-green-600' : 'text-blue-600'}">
+                                    <span class="mr-2">${weather.rainStatus}</span>
+                                    ${weather.rainStatus.includes('Rain') ? 
+                                        '<svg class="w-6 h-6 text-blue-400" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 21a9 9 0 01-9-9c0-1.85.45-3.6.45-3.6s-1.8-1.5-.6-4.5c.35-1.5.3-2.1.25-2.4a.5.5 0 01.8-.45C4.7 2.65 6.65 3 9 3c3.55 0 6.6 1.45 8.7 3.6 2.15 2.2 3.3 5.1 3.3 8.4 0 4.97-4.03 9-9 9z"/></svg>' : 
+                                        '<svg class="w-6 h-6 text-yellow-500" fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/></svg>'}
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                    ttsPrompt = `The maximum temperature for tomorrow is predicted to be ${weather.maxTemp.toFixed(1)} degrees Celsius. The rain forecast is: ${weather.rainStatus}`;
+                    break;
+
+                case 'air_quality':
+                    const air = predictAirQuality(data.MQ7, data.MQ2);
+                    predictionText = `
+                        <h3 class="text-2xl font-bold text-gray-800 mb-4">Tomorrow's Air Quality Outlook</h3>
+                        <div class="space-y-4">
+                            <div class="p-3 border rounded-lg bg-green-50">
+                                <p class="text-base font-semibold text-gray-700 mb-1">CO (MQ7) Level:</p>
+                                <div class="text-3xl font-bold text-orange-600">${air.mq7.toFixed(2)} ppm</div>
+                            </div>
+                            <div class="p-3 border rounded-lg bg-green-50">
+                                <p class="text-base font-semibold text-gray-700 mb-1">Flammable Gas (MQ2) Raw:</p>
+                                <div class="text-3xl font-bold text-yellow-700">${air.mq2.toFixed(0)}</div>
+                            </div>
+                            <p class="text-lg font-semibold mt-2">${air.status}</p>
+                        </div>
+                    `;
+                    ttsPrompt = `Tomorrow's predicted air quality is ${air.status}. The carbon monoxide level is approximately ${air.mq7.toFixed(1)} parts per million.`;
+                    break;
+                    
+                case 'uv_index':
+                    const uv = predictUVIndex(data.UVI);
+                    predictionText = `
+                        <h3 class="text-2xl font-bold text-gray-800 mb-4">Tomorrow's UV Index Outlook</h3>
+                        <div class="space-y-4">
+                            <div class="p-3 border rounded-lg bg-yellow-50">
+                                <p class="text-base font-semibold text-gray-700 mb-1">Predicted UV Index:</p>
+                                <div class="text-3xl font-bold text-red-500">${uv.uvi}</div>
+                            </div>
+                            <p class="text-lg font-semibold mt-2 text-gray-800">Status: ${uv.status}</p>
+                        </div>
+                    `;
+                    ttsPrompt = `Tomorrow's predicted UV Index is ${uv.uvi}. This is classified as ${uv.status}.`;
+                    break;
+
+                default:
+                    predictionText = `<span class="text-red-500">Please select a valid prediction type.</span>`;
+                    ttsPrompt = 'Please select a valid prediction type.';
+            }
+
+            outputDiv.innerHTML = predictionText;
+            window.synthesizeSpeech(ttsPrompt, speaker, ttsDivId);
+        }
+
+        window.handlePredictionAndTTS = handlePredictionAndTTS; // Expose to global scope
+    </script>
+</body>
+</html>

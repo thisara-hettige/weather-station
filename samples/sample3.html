@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Weather & Air Quality Dashboard</title>
+    <style>
+        /* General Styling for a dark, clean look */
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #121212;
+            color: #E0E0E0;
+            margin: 0;
+            padding: 20px;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        h1 {
+            color: #bb86fc;
+            text-align: center;
+            margin-bottom: 30px;
+        }
+        /* Card Layout */
+        .cards {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin-bottom: 40px;
+        }
+        .card {
+            background-color: #1e1e1e;
+            border-radius: 12px;
+            padding: 20px;
+            text-align: center;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.4);
+            transition: transform 0.2s, box-shadow 0.2s;
+            border: 1px solid #333;
+        }
+        .card:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 6px 12px rgba(0, 0, 0, 0.6);
+        }
+        .card-title {
+            display: block;
+            font-size: 0.9em;
+            color: #AAAAAA;
+            margin-bottom: 10px;
+        }
+        .card-value {
+            display: block;
+            font-size: 2.2em;
+            font-weight: bold;
+            color: #FFFFFF;
+        }
+        .card-unit {
+            font-size: 1.0em;
+            color: #999999;
+            display: block;
+        }
+
+        /* Specific Air Quality Status Styling */
+        .air-quality-card {
+            cursor: pointer;
+            border: 2px solid #555;
+        }
+        .air-quality-card:hover {
+            border-color: #bb86fc;
+        }
+        .air-quality-card .status-note {
+            font-size: 0.8em;
+            color: #777;
+            margin-top: 5px;
+        }
+        
+        /* Status Color Coding for Air Quality Card */
+        .status-good { color: #4CAF50; } /* Green */
+        .status-poor { color: #FFEB3B; } /* Yellow */
+        .status-critical { color: #F44336; } /* Red */
+
+
+        /* Chart Styling */
+        .chart-container {
+            background-color: #1e1e1e;
+            padding: 20px;
+            border-radius: 12px;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.4);
+            height: 400px; /* Fixed height for the chart */
+        }
+        /* Responsive adjustments */
+        @media (max-width: 600px) {
+            .cards {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+    
+    <!-- CRITICAL: Script Loading Order Fix (MUST be in this sequence) -->
+    <!-- 1. CORE CHART.JS LIBRARY -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    
+    <!-- 2. MOMENT.JS DEPENDENCY (For Date/Time handling) -->
+    <script src="https://cdn.jsdelivr.net/npm/moment@2.30.1/moment.min.js"></script>
+
+    <!-- 3. CHART.JS ADAPTER (MUST load after Moment and Chart.js) -->
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-moment@1.0.1/dist/chartjs-adapter-moment.min.js"></script>
+
+</head>
+<body>
+    <div class="container">
+        <h1>Raspberry Pi Environmental Dashboard</h1>
+
+        <div class="cards">
+            <!-- 1. TEMPERATURE CARD -->
+            <div class="card">
+                <span class="card-title">TEMPERATURE</span>
+                <span class="card-value" id="temp-value">{{ current_data.T }}</span>
+                <span class="card-unit">°C</span>
+            </div>
+
+            <!-- 2. HUMIDITY CARD -->
+            <div class="card">
+                <span class="card-title">HUMIDITY</span>
+                <span class="card-value" id="humidity-value">{{ current_data.H }}</span>
+                <span class="card-unit">%</span>
+            </div>
+
+            <!-- 3. PRESSURE CARD -->
+            <div class="card">
+                <span class="card-title">PRESSURE</span>
+                <span class="card-value" id="pressure-value">{{ current_data.P }}</span>
+                <span class="card-unit">hPa</span>
+            </div>
+
+            <!-- 4. ALTITUDE CARD -->
+            <div class="card">
+                <span class="card-title">ALTITUDE</span>
+                <span class="card-value" id="altitude-value">{{ current_data.A }}</span>
+                <span class="card-unit">m</span>
+            </div>
+
+            <!-- 5. UV INDEX CARD -->
+            <div class="card">
+                <span class="card-title">UV INDEX</span>
+                <span class="card-value" id="uvi-value">{{ current_data.UVI }}</span>
+                <span class="card-unit">UVI</span>
+            </div>
+            
+            <!-- 6. RAIN STATUS CARD -->
+            <div class="card">
+                <span class="card-title">RAIN STATUS</span>
+                <span class="card-value" id="rain-value">{{ current_data.Rain }}</span>
+                <span class="card-unit">Condition</span>
+            </div>
+            
+            <!-- 7. NEW COMBINED AIR QUALITY CARD (Clickable) -->
+            <div class="card air-quality-card" onclick="window.location.href='/air_quality_details';" style="cursor: pointer;">
+                <span class="card-title">AIR QUALITY</span>
+                <!-- Use dynamic class for color coding -->
+                <span class="card-value status-{{ current_data.air_quality_class }}" id="aq-value">{{ current_data.air_quality_status }}</span>
+                <span class="status-note">Click for CO, LPG, Smoke details.</span>
+            </div>
+            
+        </div>
+
+        <!-- Temperature Chart -->
+        <div class="chart-container">
+            <h2>Temperature: 24h History & 24h Prediction</h2>
+            <canvas id="tempChart"></canvas>
+        </div>
+    </div>
+
+    <script>
+        const initialChartData = {{ chart_data | safe }};
+        const currentDataElementIds = {
+            'T': 'temp-value',
+            'H': 'humidity-value',
+            'P': 'pressure-value',
+            'A': 'altitude-value',
+            'UVI': 'uvi-value',
+            'Rain': 'rain-value',
+            'air_quality_status': 'aq-value',
+            'air_quality_class': 'aq-value' // We target the same element for text and class
+        };
+
+        let tempChart;
+
+        function updateCardValue(id, value, isStatus = false, statusClass = null) {
+            const element = document.getElementById(id);
+            if (element) {
+                element.textContent = value;
+                // If it's the air quality status, update the class for color
+                if (isStatus && statusClass) {
+                     element.className = 'card-value status-' + statusClass;
+                }
+            }
+        }
+
+        function createChart(chartId, data) {
+            const ctx = document.getElementById(chartId).getContext('2d');
+            
+            // Format data for Chart.js
+            const historicalData = data.Historical.times.map((t, i) => ({
+                x: t,
+                y: data.Historical.values[i]
+            }));
+            const predictionData = data.Prediction.times.map((t, i) => ({
+                x: t,
+                y: data.Prediction.values[i]
+            }));
+
+            // Combine for a smooth line transition point
+            if (historicalData.length > 0) {
+                const lastHistPoint = historicalData[historicalData.length - 1];
+                // Ensure prediction starts exactly where history ends for seamless transition
+                if (predictionData.length > 0 && predictionData[0].x !== lastHistPoint.x) {
+                    predictionData.unshift(lastHistPoint);
+                }
+            }
+
+
+            tempChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    datasets: [
+                        {
+                            label: 'Historical Temp',
+                            data: historicalData,
+                            borderColor: data.Historical.color,
+                            backgroundColor: 'rgba(75, 192, 192, 0.2)',
+                            borderWidth: 3,
+                            pointRadius: 3,
+                            tension: 0.4,
+                            segment: {
+                                borderColor: ctx => historicalData.length > 0 ? historicalData[historicalData.length - 1].x < ctx.p1.x ? 'rgba(75, 192, 192, 1)' : 'rgba(75, 192, 192, 1)' : 'rgba(75, 192, 192, 1)',
+                            }
+                        },
+                        {
+                            label: 'Predicted Temp',
+                            data: predictionData,
+                            borderColor: data.Prediction.color,
+                            backgroundColor: 'rgba(255, 99, 132, 0.1)',
+                            borderWidth: 2,
+                            borderDash: [5, 5],
+                            pointRadius: 0,
+                            tension: 0.4,
+                            // Ensure the prediction line is only visible beyond the history
+                            // This part is crucial for smooth blending at the historical end point
+                            segment: {
+                                borderDash: ctx => {
+                                    if (ctx.p1.parsed.x === historicalData[historicalData.length - 1].x) {
+                                        return [0, 0]; // Solid line at the join point
+                                    }
+                                    return [5, 5]; // Dashed line for the rest of the prediction
+                                }
+                            },
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        x: {
+                            type: 'time',
+                            time: {
+                                unit: 'hour',
+                                tooltipFormat: 'll LT',
+                                displayFormats: {
+                                    hour: 'MMM D, hA'
+                                }
+                            },
+                            title: {
+                                display: true,
+                                text: 'Time (UTC)'
+                            },
+                            grid: {
+                                color: '#333333'
+                            }
+                        },
+                        y: {
+                            title: {
+                                display: true,
+                                text: 'Temperature (°C)'
+                            },
+                            grid: {
+                                color: '#333333'
+                            }
+                        }
+                    },
+                    plugins: {
+                        legend: {
+                            labels: {
+                                color: '#E0E0E0'
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        function refreshData() {
+            fetch('/api/data')
+                .then(response => response.json())
+                .then(data => {
+                    // Update main cards
+                    for (const key in currentDataElementIds) {
+                        if (data.hasOwnProperty(key)) {
+                            // Special handling for the Air Quality Status
+                            const isStatus = key === 'air_quality_status';
+                            const statusClass = data['air_quality_class'];
+                            updateCardValue(currentDataElementIds[key], data[key], isStatus, statusClass);
+                        }
+                    }
+                })
+                .catch(error => console.error('Error fetching data:', error));
+        }
+
+        // Initialize chart on page load
+        document.addEventListener('DOMContentLoaded', () => {
+            createChart('tempChart', initialChartData);
+            // Start periodic refresh of current data cards (e.g., every 10 seconds)
+            setInterval(refreshData, 10000); 
+        });
+
+    </script>
+</body>
+</html>
